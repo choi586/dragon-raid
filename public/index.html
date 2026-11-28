@@ -545,6 +545,20 @@
                 onRoomUpdate(m.room);
             } else if (m.t === 'players') {
                 onPlayersUpdate(m.players || {});
+            } else if (m.t === 'u') {
+                // 전투 중: 달라진 위치·체력만 짧게 옴
+                if (m.b && state.roomData) {
+                    const r = state.roomData;
+                    r.bossX = m.b[0]; r.bossZ = m.b[1]; r.bossRotY = m.b[2]; r.bossHp = m.b[3];
+                    onRoomUpdate(r);
+                }
+                if (m.p && state.roomPlayers) {
+                    Object.keys(m.p).forEach(uid => {
+                        const d = state.roomPlayers[uid], a = m.p[uid];
+                        if (d) { d.x = a[0]; d.z = a[1]; d.rotY = a[2]; d.hp = a[3]; }
+                    });
+                    onPlayersUpdate(state.roomPlayers);
+                }
             } else if (m.t === 'err') {
                 showToast(`⚠️ ${m.msg}`);
             }
@@ -1558,7 +1572,7 @@
                 if (state.screen !== 'playing') return;
                 pushMyPlayerState();
                 sendBossState(null);
-            }, 100);
+            }, 150);
         }
 
         function cleanupMultiplayerListeners() {

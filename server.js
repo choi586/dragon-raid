@@ -3,6 +3,8 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3600;
@@ -33,22 +35,37 @@ const server = http.createServer((req, res) => {
     res.writeHead(403);
     return res.end();
   }
-  fs.readFile(file, (err, buf) => {
-    if (err) {
+  // 전송량 줄이기: 글자 파일은 압축해서, 안 바뀐 파일은 다시 안 보냄(304)
+  let f = cache.get(file);
+  if (!f) {
+    let raw;
+    try { raw = fs.readFileSync(file); } catch (e) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('not found');
     }
-    res.writeHead(200, {
-      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
-      'Cache-Control': 'no-cache',
-    });
-    res.end(buf);
-  });
+    const ext = path.extname(file);
+    f = {
+      type: MIME[ext] || 'application/octet-stream',
+      raw,
+      gz: /\.(html|js|css)$/.test(ext) ? zlib.gzipSync(raw, { level: 9 }) : null,
+      tag: '"' + crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16) + '"',
+    };
+    cache.set(file, f);
+  }
+  const head = { 'Content-Type': f.type, 'Cache-Control': 'no-cache', ETag: f.tag, Vary: 'Accept-Encoding' };
+  if (req.headers['if-none-match'] === f.tag) { res.writeHead(304, head); return res.end(); }
+  const gz = f.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+  if (gz) head['Content-Encoding'] = 'gzip';
+  res.writeHead(200, head);
+  res.end(gz ? f.gz : f.raw);
 });
+const cache = new Map();
 
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 16 * 1024 });
 const rooms = new Map(); // code -> room
 let nextId = 1;
+
+const r2 = (v) => Math.round(v * 100) / 100;
 
 function num(v, min, max, fallback) {
   return typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
@@ -66,9 +83,9 @@ function applyPlayerData(p, d) {
   if ('level' in d) p.level = Math.round(num(d.level, 1, 999, 1));
   if ('weaponId' in d) p.weaponId = WEAPON_IDS.includes(d.weaponId) ? d.weaponId : 'rusty_sword';
   if ('ready' in d) p.ready = !!d.ready;
-  if ('x' in d) p.x = num(d.x, -40, 40, 0);
-  if ('z' in d) p.z = num(d.z, -40, 40, 14);
-  if ('rotY' in d) p.rotY = num(d.rotY, -1000, 1000, 0);
+  if ('x' in d) p.x = r2(num(d.x, -40, 40, 0));
+  if ('z' in d) p.z = r2(num(d.z, -40, 40, 14));
+  if ('rotY' in d) p.rotY = r2(num(d.rotY, -1000, 1000, 0));
   if ('maxHp' in d) p.maxHp = Math.round(num(d.maxHp, 1, 1000000, 1400));
   if ('hp' in d) p.hp = Math.round(num(d.hp, 0, 1000000, 1400));
   if ('alive' in d) p.alive = !!d.alive;
@@ -111,15 +128,32 @@ function broadcast(room, obj) {
   room.members.forEach((m) => { if (m.ws.readyState === 1) m.ws.send(text); });
 }
 
+// 전송량 줄이기: 방·파티 전체 정보는 바뀌었을 때만 보내고,
+// 전투 중 계속 바뀌는 위치·체력은 달라진 것만 짧게(u) 보낸다.
+const moveKey = (p) => p.x + ',' + p.z + ',' + p.rotY + ',' + p.hp;
+const infoKey = (p) => [p.nickname, p.level, p.weaponId, p.ready, p.maxHp, p.alive].join('|');
+
 function flush(room) {
   if (room.roomDirty) {
     room.roomDirty = false;
+    room.bossMoved = false;
     broadcast(room, { t: 'room', room: roomView(room) });
   }
   if (room.playersDirty) {
     room.playersDirty = false;
+    room.members.forEach((m) => { m.moved = false; });
     broadcast(room, { t: 'players', players: playersView(room) });
   }
+  const b = room.bossMoved ? [room.bossX, room.bossZ, room.bossRotY, room.bossHp] : undefined;
+  room.bossMoved = false;
+  const moved = [];
+  room.members.forEach((m) => { if (m.moved) { m.moved = false; moved.push(m); } });
+  if (!b && !moved.length) return;
+  room.members.forEach((m) => {
+    let p;
+    for (const o of moved) if (o !== m) (p || (p = {}))[o.data.id] = [o.data.x, o.data.z, o.data.rotY, o.data.hp];
+    if (b || p) send(m.ws, { t: 'u', b, p });
+  });
 }
 
 function makeCode() {
@@ -205,8 +239,10 @@ const handlers = {
     if (!room) return;
     const member = room.members.get(ws.id);
     if (!member) return;
+    const info = infoKey(member.data), mv = moveKey(member.data);
     applyPlayerData(member.data, m.d);
-    room.playersDirty = true;
+    if (infoKey(member.data) !== info) room.playersDirty = true;
+    else if (moveKey(member.data) !== mv) member.moved = true;
     checkDefeat(room);
   },
 
@@ -231,16 +267,18 @@ const handlers = {
     if (n <= 0) return;
     room.bossHp = Math.max(0, room.bossHp - n); // 보스 체력은 줄어들기만 한다
     if (room.bossHp <= 0) room.status = 'victory';
-    room.roomDirty = true;
-    if (room.status === 'victory') flush(room);
+    if (room.status === 'victory') { room.roomDirty = true; flush(room); }
+    else room.bossMoved = true;
   },
 
   boss(ws, m) {
     const room = ws.room;
     if (!room || room.hostId !== ws.id || room.status !== 'playing') return;
-    room.bossX = num(m.x, -40, 40, room.bossX);
-    room.bossZ = num(m.z, -40, 40, room.bossZ);
-    room.bossRotY = num(m.rotY, -1000, 1000, room.bossRotY);
+    const bx = room.bossX, bz = room.bossZ, br = room.bossRotY;
+    room.bossX = r2(num(m.x, -40, 40, room.bossX));
+    room.bossZ = r2(num(m.z, -40, 40, room.bossZ));
+    room.bossRotY = r2(num(m.rotY, -1000, 1000, room.bossRotY));
+    if (room.bossX !== bx || room.bossZ !== bz || room.bossRotY !== br) room.bossMoved = true;
     const p = m.pattern;
     if (p && typeof p === 'object') {
       room.lastPattern = {
@@ -254,8 +292,8 @@ const handlers = {
           z: num(zn && zn.z, -40, 40, 0),
         })),
       };
+      room.roomDirty = true; // 새 패턴은 방 정보 전체로 알림
     }
-    room.roomDirty = true;
   },
 
   leave(ws) {
@@ -285,8 +323,8 @@ wss.on('connection', (ws) => {
   ws.on('error', () => {});
 });
 
-// 0.1초마다 바뀐 방 상태를 한꺼번에 내보낸다
-setInterval(() => { rooms.forEach(flush); }, 100);
+// 0.15초마다 바뀐 것만 한꺼번에 내보낸다
+setInterval(() => { rooms.forEach(flush); }, 150);
 
 // 끊긴 연결 정리
 setInterval(() => {
