@@ -1,0 +1,10 @@
+{
+  "name": "dragon-raid",
+  "version": "1.0.0",
+  "description": "드래곤 레이드 3D — 방 코드로 2~6명이 함께 드래곤을 잡는 브라우저 협동 게임 (Three.js + WebSocket)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "license": "MIT",
+  "dependencies": { "ws": "^8.23.0" },
+  "engines": { "node": ">=18" }
+}
